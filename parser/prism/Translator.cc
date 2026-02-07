@@ -404,6 +404,37 @@ template <typename PrismNode>
 ast::ExpressionPtr Translator::desugarMlhs(core::LocOffsets loc, PrismNode *lhs, ast::ExpressionPtr rhs) {
     static_assert(is_same_v<PrismNode, pm_multi_target_node> || is_same_v<PrismNode, pm_multi_write_node>);
 
+    auto isValidAssignmentTarget = [](pm_node_t *node) -> bool {
+        switch (PM_NODE_TYPE(node)) {
+            case PM_LOCAL_VARIABLE_TARGET_NODE:
+            case PM_INSTANCE_VARIABLE_TARGET_NODE:
+            case PM_CLASS_VARIABLE_TARGET_NODE:
+            case PM_GLOBAL_VARIABLE_TARGET_NODE:
+            case PM_CONSTANT_TARGET_NODE:
+            case PM_CONSTANT_PATH_TARGET_NODE:
+            case PM_CALL_TARGET_NODE:
+            case PM_INDEX_TARGET_NODE:
+            case PM_MULTI_TARGET_NODE:
+            case PM_REQUIRED_PARAMETER_NODE:
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    auto lefts = absl::MakeSpan(lhs->lefts.nodes, lhs->lefts.size);
+    auto rights = absl::MakeSpan(lhs->rights.nodes, lhs->rights.size);
+    for (auto *c : lefts) {
+        if (!isValidAssignmentTarget(c)) {
+            return MK::EmptyTree();
+        }
+    }
+    for (auto *c : rights) {
+        if (!isValidAssignmentTarget(c)) {
+            return MK::EmptyTree();
+        }
+    }
+
     ast::InsSeq::STATS_store stats;
 
     core::NameRef tempRhs = nextUniqueDesugarName(core::Names::assignTemp());
@@ -414,8 +445,6 @@ ast::ExpressionPtr Translator::desugarMlhs(core::LocOffsets loc, PrismNode *lhs,
     bool didSplat = false;
     auto zloc = loc.copyWithZeroLength();
 
-    auto lefts = absl::MakeSpan(lhs->lefts.nodes, lhs->lefts.size);
-    auto rights = absl::MakeSpan(lhs->rights.nodes, lhs->rights.size);
     bool hasSplat = lhs->rest && PM_NODE_TYPE_P(lhs->rest, PM_SPLAT_NODE);
     size_t totalSize = lefts.size() + (hasSplat ? 1 : 0) + rights.size();
 
@@ -1247,8 +1276,12 @@ ast::ExpressionPtr Translator::desugarAssignment(pm_node_t *untypedNode) {
             // Substitute a fake local variable assignment so parsing can continue
             lhs = MK::Local(nameLoc, core::Names::dynamicConstAssign());
         } else {
-            auto name = translateConstantName(node->name);
-            auto constantName = ctx.state.enterNameConstant(name);
+            core::NameRef constantName;
+            if (node->name == PM_CONSTANT_ID_UNSET) {
+                constantName = core::Names::Constants::ConstantNameMissing();
+            } else {
+                constantName = ctx.state.enterNameConstant(translateConstantName(node->name));
+            }
             lhs = MK::UnresolvedConstant(nameLoc, MK::EmptyTree(), constantName);
         }
     } else if constexpr (is_same_v<PrismAssignmentNode, pm_constant_path_write_node>) {
@@ -1268,8 +1301,12 @@ ast::ExpressionPtr Translator::desugarAssignment(pm_node_t *untypedNode) {
             } else {
                 scope = desugar(target->parent);
             }
-            auto name = translateConstantName(target->name);
-            auto constantName = ctx.state.enterNameConstant(name);
+            core::NameRef constantName;
+            if (target->name == PM_CONSTANT_ID_UNSET) {
+                constantName = core::Names::Constants::ConstantNameMissing();
+            } else {
+                constantName = ctx.state.enterNameConstant(translateConstantName(target->name));
+            }
             lhs = MK::UnresolvedConstant(pathLoc, move(scope), constantName);
         }
     } else {
@@ -1600,6 +1637,10 @@ ast::ExpressionPtr Translator::desugar(pm_node_t *node) {
             }
 
             // Wrap in an InsSeq with the predicate assignment (if there is a predicate)
+            if (caseMatchNode->predicate == nullptr) {
+                return resultExpr;
+            }
+
             auto predicate = desugar(caseMatchNode->predicate);
             auto tempName = nextUniqueDesugarName(core::Names::assignTemp());
             auto assignExpr = MK::Assign(predicate.loc(), tempName, move(predicate));
@@ -1786,14 +1827,16 @@ ast::ExpressionPtr Translator::desugar(pm_node_t *node) {
         }
         case PM_CONSTANT_PATH_TARGET_NODE: { // Target of an indirect write to a constant path
             // ... like `A::TARGET1, A::TARGET2 = 1, 2`, `rescue => A::TARGET`, etc.
-            return translateConst<pm_constant_path_target_node>(node);
+            constexpr bool checkForDynamicConstAssign = true;
+            return translateConst<pm_constant_path_target_node, checkForDynamicConstAssign>(node);
         }
         case PM_CONSTANT_PATH_WRITE_NODE: { // Regular assignment to a constant path, e.g. `A::B = 1`
             return desugarAssignment<pm_constant_path_write_node>(node);
         }
         case PM_CONSTANT_TARGET_NODE: { // Target of an indirect write to a constant
             // ... like `TARGET1, TARGET2 = 1, 2`, `rescue => TARGET`, etc.
-            return translateConst<pm_constant_target_node>(node);
+            constexpr bool checkForDynamicConstAssign = true;
+            return translateConst<pm_constant_target_node, checkForDynamicConstAssign>(node);
         }
         case PM_CONSTANT_AND_WRITE_NODE: { // And-assignment to a constant, e.g. `C &&= false`
             return desugarConstantOpAssign<pm_constant_and_write_node, OpAssignKind::And>(node);
@@ -2036,6 +2079,28 @@ ast::ExpressionPtr Translator::desugar(pm_node_t *node) {
         }
         case PM_FOR_NODE: { // `for x in a; ...; end`
             auto forNode = down_cast<pm_for_node>(node);
+
+            auto isValidTarget = [](pm_node_t *node) {
+                switch (PM_NODE_TYPE(node)) {
+                    case PM_LOCAL_VARIABLE_TARGET_NODE:
+                    case PM_INSTANCE_VARIABLE_TARGET_NODE:
+                    case PM_CLASS_VARIABLE_TARGET_NODE:
+                    case PM_GLOBAL_VARIABLE_TARGET_NODE:
+                    case PM_CONSTANT_TARGET_NODE:
+                    case PM_CONSTANT_PATH_TARGET_NODE:
+                    case PM_CALL_TARGET_NODE:
+                    case PM_INDEX_TARGET_NODE:
+                    case PM_MULTI_TARGET_NODE:
+                        return true;
+                    default:
+                        return false;
+                }
+            };
+
+            // Index might be invalid in error recovery cases, match original parser behavior.
+            if (!isValidTarget(forNode->index)) {
+                return MK::Nil(location.copyWithZeroLength());
+            }
 
             auto *mlhs = PM_NODE_TYPE_P(forNode->index, PM_MULTI_TARGET_NODE)
                              ? down_cast<pm_multi_target_node>(forNode->index)
@@ -2375,7 +2440,7 @@ ast::ExpressionPtr Translator::desugar(pm_node_t *node) {
                 constexpr uint32_t length = "**"sv.size();
                 kwrestLoc = core::LocOffsets{location.beginPos() + length, location.endPos()};
             } else { // An anonymous keyword rest parameter, like `def foo(**)`
-                sorbetName = nextUniqueParserName(core::Names::starStar());
+                sorbetName = core::Names::starStar();
 
                 // This location *does* include the whole `**`.
                 kwrestLoc = location;
@@ -2750,8 +2815,17 @@ ast::ExpressionPtr Translator::desugar(pm_node_t *node) {
         }
         case PM_SUPER_NODE: { // A `super` call with explicit args, like `super()`, `super(a, b)`
             // If there's no arguments (except a literal block argument), then it's a `PM_FORWARDING_SUPER_NODE`.
-            categoryCounterInc("Prism fallback", "PM_SUPER_NODE");
-            throw PrismFallback{};
+            auto superNode = down_cast<pm_super_node>(node);
+
+            auto receiver = MK::Self(location.copyWithZeroLength());
+            auto methodName = maybeTypedSuper();
+            // Whitequark synthesizes a Send node for super where methodLoc is the full super expression,
+            // not just the `super` keyword. This matches the behavior in the legacy Desugar.cc.
+            auto methodNameLoc = location;
+            auto block = desugarBlock(superNode->block, superNode->arguments, superNode->base.location);
+            auto isPrivateOk = true; // Matches previous parser+desugar behaviour
+            return desugarMethodCall(move(receiver), methodName, methodNameLoc, superNode->arguments,
+                                     superNode->rparen_loc, move(block), location, isPrivateOk);
         }
         case PM_SYMBOL_NODE: { // A symbol literal, e.g. `:foo`, or `a:` in `{a: 1}`
             auto symNode = down_cast<pm_symbol_node>(node);
@@ -2876,7 +2950,7 @@ ast::ExpressionPtr Translator::desugar(pm_node_t *node) {
             unreachable("Prism's parser never produces `PM_SCOPE_NODE` nodes.");
 
         case PM_MISSING_NODE: {
-            return MK::UnresolvedConstant(location, MK::EmptyTree(), core::Names::Constants::ErrorNode());
+            return MK::Constant(location, core::Symbols::ErrorNode());
         }
     }
 }
@@ -4356,7 +4430,7 @@ ast::ExpressionPtr Translator::translateConst(pm_node_t *anyNode) {
     // Constant name might be unset, e.g. `::`.
     if (node->name == PM_CONSTANT_ID_UNSET) {
         auto location = translateLoc(node->base.location);
-        return MK::UnresolvedConstant(location, MK::EmptyTree(), core::Names::empty());
+        return MK::UnresolvedConstant(location, MK::EmptyTree(), core::Names::Constants::ConstantNameMissing());
     }
 
     // It's important that in all branches `enterNameUTF8` is called, which `translateConstantName` does,
@@ -4371,7 +4445,9 @@ ast::ExpressionPtr Translator::translateConst(pm_node_t *anyNode) {
                           is_same_v<PrismLhsNode, pm_constant_and_write_node> ||
                           is_same_v<PrismLhsNode, pm_constant_or_write_node>) {
                 location = translateLoc(node->name_loc);
-            } else if constexpr (is_same_v<PrismLhsNode, pm_constant_path_node>) {
+            } else if constexpr (is_same_v<PrismLhsNode, pm_constant_path_node> ||
+                                 is_same_v<PrismLhsNode, pm_constant_path_target_node> ||
+                                 is_same_v<PrismLhsNode, pm_constant_target_node>) {
                 location = translateLoc(node->base.location);
             } else {
                 static_assert(always_false_v<PrismLhsNode>, "Unexpected case");
@@ -4513,6 +4589,13 @@ ast::ClassDef::RHS_store Translator::desugarClassOrModule(pm_node *prismBodyNode
     if (prismBodyNode == nullptr) { // Empty body
         ast::ClassDef::RHS_store result;
         result.emplace_back(MK::EmptyTree());
+        return result;
+    }
+
+    if (PM_NODE_TYPE_P(prismBodyNode, PM_BEGIN_NODE)) {
+        auto beginNode = down_cast<pm_begin_node>(prismBodyNode);
+        ast::ClassDef::RHS_store result;
+        result.emplace_back(desugarBegin(beginNode));
         return result;
     }
 
